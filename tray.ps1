@@ -310,6 +310,10 @@ $miPicHd.add_Click({ Set-TvPicture 1920 1080 })
 [void]$miPic.DropDownItems.Add($miPicHd)
 [void]$menu.Items.Add($miPic)
 
+$miDetach = New-Object System.Windows.Forms.ToolStripMenuItem 'Remove TV completely in desktop mode'
+$miDetach.add_Click({ Toggle-Detach })
+[void]$menu.Items.Add($miDetach)
+
 $miSettings = Add-Item 'Settings...' { Show-Settings }
 $miStartup = Add-Item 'Start with Windows' { Set-Startup (-not (Get-Startup)); Update-Tray }
 [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
@@ -366,6 +370,38 @@ function Set-ReturnTo([string]$value) {
     Update-Tray
 }
 
+# Desktop mode can take the TV out of Windows entirely (its monitor entry is turned off), so the graphics driver
+# stops seeing it. Turning that off needs administrator rights once, to create two small scheduled tasks.
+function Task-Exists([string]$name) { & schtasks.exe /query /tn $name 2>&1 | Out-Null; return ($LASTEXITCODE -eq 0) }
+function Toggle-Detach {
+    try {
+        $cfg = Load-Config
+        if (-not $cfg) { return }
+        $isOn = [bool]($cfg.tv -and ($cfg.tv.detach -eq $true))
+        if ($isOn) {
+            $cfg.tv | Add-Member -NotePropertyName detach -NotePropertyValue $false -Force
+            Save-Config $cfg
+            if (Task-Exists 'DisplayModes-TvEnable') { [void](& schtasks.exe /run /tn 'DisplayModes-TvEnable' 2>&1) }
+            Show-Balloon 'The TV stays listed in Windows in desktop mode again'
+            Log-Tray 'detach: off'
+        } elseif ((Task-Exists 'DisplayModes-TvEnable') -and (Task-Exists 'DisplayModes-TvDisable')) {
+            $cfg.tv | Add-Member -NotePropertyName detach -NotePropertyValue $true -Force
+            Save-Config $cfg
+            Show-Balloon 'Desktop mode now removes the TV completely'
+            Log-Tray 'detach: on'
+        } else {
+            Show-Balloon 'Windows will ask for permission once'
+            $setup = Join-Path $here 'setup-tv-removal.ps1'
+            $user = '{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME
+            Start-Process -FilePath powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$setup`"", '-User', "`"$user`"")
+            $cfg = Load-Config
+            if ($cfg -and $cfg.tv -and ($cfg.tv.detach -eq $true)) { Show-Balloon 'Done: desktop mode now removes the TV completely'; Log-Tray 'detach: set up and on' }
+            else { Show-Balloon 'Not set up (see tv-device-log.txt)'; Log-Tray 'detach: setup did not finish' }
+        }
+        Update-Tray
+    } catch { Log-Tray "Toggle-Detach failed: $_"; Show-Balloon 'Could not change that (see tray-log.txt)' }
+}
+
 # TV resolution: 4K runs at 60 Hz, 1080p at 120 Hz (the highest refresh the TV offers at that size is picked automatically)
 function Set-TvPicture([int]$w, [int]$h) {
     try {
@@ -403,7 +439,8 @@ function Update-Tray {
     $miHome.Checked = (-not $isPrev)
     $miPrev.Checked = $isPrev
     $hasTv = ($cfg -and (@($cfg.monitors | Where-Object { $_.role -eq 'tv' }).Count -gt 0))
-    foreach ($it in @($miSleep, $miWake, $miReturn, $miPic)) { $it.Enabled = [bool]$hasTv }
+    foreach ($it in @($miSleep, $miWake, $miReturn, $miPic, $miDetach)) { $it.Enabled = [bool]$hasTv }
+    $miDetach.Checked = [bool]($cfg -and $cfg.tv -and ($cfg.tv.detach -eq $true))
     $tvMon = $null
     if ($cfg) { $tvMon = @($cfg.monitors | Where-Object { $_.role -eq 'tv' }) | Select-Object -First 1 }
     $is4k = ($tvMon -and ([int]$tvMon.height -ge 2160))

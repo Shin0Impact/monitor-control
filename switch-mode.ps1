@@ -51,6 +51,7 @@ $TV_HDMI_INPUT = [string]$Cfg.tv.hdmiInput
 $TV_AUDIO = [string]$Cfg.tv.audio
 $TV_APP = if ($Cfg.tv.tvApp) { [string]$Cfg.tv.tvApp } else { 'com.tcl.tv' }
 $RETURN_TO = if ($Cfg.returnTo -eq 'previous') { 'previous' } else { 'home' }
+$TV_DETACH = [bool]($Cfg.tv -and ($Cfg.tv.detach -eq $true))   # desktop mode takes the TV out of Windows completely
 
 $log = Join-Path $here $(if ($Mode -eq 'tvaction') { 'tv-log.txt' } else { 'switch-log.txt' })
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -272,6 +273,34 @@ function Get-ActiveScreens {
     Import-Csv $tmp | Where-Object { $_.Active -eq 'Yes' }
 }
 
+# Turn the TV's monitor entry in Windows on or off (needs the one-time setup from the tray menu).
+# Off means Windows and the graphics driver don't see the TV at all (no ghost screen, no G-Sync confusion).
+function Tv-Monitors { foreach ($id in $TV_IDS) { Get-PnpDevice -Class Monitor -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like "DISPLAY\$id\*" } } }
+function Tv-Device([string]$action) {
+    if ((-not $TV_DETACH) -or ($TV_IDS.Count -eq 0)) { return $true }
+    try {
+        $devs = @(Tv-Monitors)
+        if ($devs.Count -eq 0) { Log "tv device: no TV monitor entry found, nothing to $action"; return $true }
+        $isOn = { @(Tv-Monitors | Where-Object { $_.Status -eq 'OK' }).Count }
+        if (($action -eq 'Enable') -and ((& $isOn) -gt 0)) { return $true }
+        if (($action -eq 'Disable') -and ((& $isOn) -eq 0)) { return $true }
+        $task = "DisplayModes-Tv$action"
+        $out = & schtasks.exe /run /tn $task 2>&1
+        if ($LASTEXITCODE -ne 0) { Log "tv device: could not start task $task ($out) - run the one-time setup from the tray menu"; return $false }
+        for ($i = 0; $i -lt 24; $i++) {
+            Start-Sleep -Milliseconds 500
+            $n = & $isOn
+            if ((($action -eq 'Enable') -and ($n -gt 0)) -or (($action -eq 'Disable') -and ($n -eq 0))) {
+                Log "tv device: $action done"
+                if ($action -eq 'Enable') { Start-Sleep -Milliseconds 1500 }   # give Windows a moment to report the screen
+                return $true
+            }
+        }
+        Log "tv device: $action did not finish in time"
+    } catch { Log "tv device: $action error $_" }
+    return $false
+}
+
 # Make sure the screens that are on sit in the configured physical order, the right one is main,
 # and each runs its native resolution at its highest refresh rate. Only touches anything if it's wrong.
 function Enforce-Layout([string[]]$on) {
@@ -321,10 +350,17 @@ function Fallback([string[]]$on, [string[]]$off) {
 }
 
 function Switch-Displays([string[]]$on, [string[]]$off) {
-    try {
-        $r = [Ccd]::Apply($on)
-        Log ("displays:`r`n" + [Ccd]::Log.TrimEnd())
-    } catch { $r = -2; Log "displays: error $_" }
+    $tries = if ($TV_DETACH) { 4 } else { 1 }
+    $r = -2
+    for ($try = 1; $try -le $tries; $try++) {
+        try {
+            $r = [Ccd]::Apply($on)
+            Log ("displays:`r`n" + [Ccd]::Log.TrimEnd())
+        } catch { $r = -2; Log "displays: error $_" }
+        if (($r -ne -1) -or ($try -eq $tries)) { break }
+        Log "displays: a screen is not reported yet, trying again ($try)"
+        Start-Sleep -Milliseconds 1500
+    }
     if ($r -ne 0) { Fallback $on $off }
     Log 'displays done'
 }
@@ -506,6 +542,7 @@ switch ($Mode) {
             $curDev = Get-PlaybackDevices | Where-Object { $_.Id -eq $cur }
             if ($cur -and ($curDev.Name -notlike "*$TV_AUDIO*")) { Set-Content -Path $saveFile -Value $cur }
         }
+        [void](Tv-Device 'Enable')
         Switch-Displays $TV_IDS $DESKTOP_IDS
         Tv-Async 'show'
         if ($TV_AUDIO) { Set-AudioWithRetry { Get-PlaybackDevices | Where-Object { $_.Active -and $_.Name -like "*$TV_AUDIO*" } } $TV_AUDIO 12 }
@@ -517,9 +554,11 @@ switch ($Mode) {
         if ($TV_IDS.Count -gt 0) { Tv-Async 'leave' }
         Use-DeskAudio
         Enforce-Layout $DESKTOP_IDS
+        [void](Tv-Device 'Disable')
     }
     'all' {
         if ($ORDER.Count -eq 0) { Log 'No screens are set in Settings - nothing to do'; break }
+        [void](Tv-Device 'Enable')
         Switch-Displays $ORDER @()
         if ($TV_IDS.Count -gt 0) { Tv-Async 'show' }
         Use-DeskAudio
